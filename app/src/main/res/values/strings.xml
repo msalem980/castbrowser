@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Cast Browser</string>
+    <string name="url_hint">Search or type address</string>
+    <string name="casting_on_tv">Playing on TV</string>
+    <string name="keepalive_channel">TV streaming</string>
+    <string name="keepalive_text">Relaying video to your TV. Keep the phone on the same Wi-Fi.</string>
+</resources>

@@ -1,0 +1,17 @@
+<resources>
+    <color name="bar_bg">#FF1B1B1F</color>
+    <color name="accent">#FF8AB4F8</color>
+    <color name="ic_bg">#FF1A237E</color>
+
+    <style name="Theme.CastBrowser" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/accent</item>
+        <item name="android:statusBarColor">@color/bar_bg</item>
+        <item name="android:navigationBarColor">@color/bar_bg</item>
+    </style>
+
+    <style name="Theme.CastBrowser.Player" parent="Theme.CastBrowser">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+    </style>
+</resources>
