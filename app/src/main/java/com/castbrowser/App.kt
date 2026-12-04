@@ -48,6 +48,7 @@ class App : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        ProxyServer.initNetwork(this)
         try { ProxyServer.startShared() } catch (e: Exception) { /* retried when needed */ }
         try {
             CastContext.getSharedInstance(this).sessionManager

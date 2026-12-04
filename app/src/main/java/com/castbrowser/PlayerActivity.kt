@@ -105,7 +105,12 @@ class PlayerActivity : AppCompatActivity(), SessionAvailabilityListener {
                 }
                 "the video host answered HTTP ${cause.responseCode} for the $what"
             } else error.errorCodeName
-            toast("Can't play this stream: $detail.$more")
+            if (isFinishing || isDestroyed) return
+            AlertDialog.Builder(this@PlayerActivity)
+                .setTitle("Can't play this stream")
+                .setMessage("${detail.replaceFirstChar { it.uppercase() }}.$more\n\nRecent requests:\n${proxy.recentLog().ifEmpty { "(none)" }}")
+                .setPositiveButton("OK", null)
+                .show()
         }
     }
 

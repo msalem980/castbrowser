@@ -11,8 +11,8 @@ android {
         applicationId = "com.castbrowser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     // A fixed key, so each new build installs as an update over the previous one.
@@ -59,6 +59,8 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.mediarouter:mediarouter:1.7.0")
     implementation("com.google.android.gms:play-services-cast-framework:22.0.0")
+    // Chrome's network stack, so video hosts that check for a real browser accept the relay.
+    implementation("com.google.android.gms:play-services-cronet:18.1.0")
 
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")

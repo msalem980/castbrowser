@@ -1,6 +1,10 @@
 package com.castbrowser
 
+import android.content.Context
+import android.util.Log
 import android.webkit.CookieManager
+import com.google.android.gms.net.CronetProviderInstaller
+import org.chromium.net.CronetEngine
 import fi.iki.elonen.NanoHTTPD
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -60,6 +64,22 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
         override fun getRequestStatus(): Int = code
     }
 
+    private val log = java.util.ArrayDeque<String>()
+
+    /** The last requests the relay made to video hosts, for the error dialog. */
+    fun recentLog(): String = synchronized(log) { log.joinToString("\n") }
+
+    private fun record(code: Int, referer: String?, url: String, viaCronet: Boolean) {
+        val u = try { URL(url) } catch (e: Exception) { null }
+        val path = u?.path?.let { if (it.length > 40) "…" + it.takeLast(40) else it } ?: url.take(60)
+        val time = java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date())
+        val line = "$time  $code  ${if (viaCronet) "chrome-net" else "basic-net"}  ref=${referer ?: "none"}\n    ${u?.host}$path"
+        synchronized(log) {
+            log.addLast(line)
+            while (log.size > 25) log.removeFirst()
+        }
+    }
+
     private val contexts = ConcurrentHashMap<String, RequestContext>()
     private val subs = ConcurrentHashMap<Int, SubEntry>()
     private val subIds = AtomicInteger(1)
@@ -69,6 +89,30 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         @Volatile private var shared: ProxyServer? = null
+
+        /** Chrome's network stack from Google Play services. Null until ready, or if unavailable. */
+        @Volatile var cronet: CronetEngine? = null
+            private set
+
+        fun initNetwork(ctx: Context) {
+            val app = ctx.applicationContext
+            try {
+                CronetProviderInstaller.installProvider(app).addOnCompleteListener { task ->
+                    try {
+                        cronet = CronetEngine.Builder(app)
+                            .enableHttp2(true)
+                            .enableQuic(true)
+                            .enableBrotli(true)
+                            .build()
+                        Log.i("CastBrowser", "Relay uses Cronet ${cronet?.versionString} (installer ok=${task.isSuccessful})")
+                    } catch (e: Throwable) {
+                        Log.w("CastBrowser", "Cronet unavailable, using plain HTTP client", e)
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w("CastBrowser", "Cronet installer failed", e)
+            }
+        }
 
         fun get(): ProxyServer = shared?.takeIf { it.isAlive } ?: startShared()
 
@@ -160,18 +204,29 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
         var url = target
         val origin = RequestContext.originOf(referer)
         repeat(8) {
-            val c = (URL(url).openConnection() as HttpURLConnection).apply {
+            val u = URL(url)
+            val engine = cronet
+            val cronetConn = try { engine?.openConnection(u) } catch (e: Throwable) { null }
+            val viaCronet = cronetConn != null
+            val raw = cronetConn ?: u.openConnection()
+            val c = (raw as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
+                // Same headers Chrome sends for a video player's cross-site request.
                 setRequestProperty("User-Agent", ua)
                 setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Language", acceptLanguage())
+                setRequestProperty("Sec-Fetch-Dest", "empty")
+                setRequestProperty("Sec-Fetch-Mode", "cors")
+                setRequestProperty("Sec-Fetch-Site", fetchSite(referer, u))
                 if (referer != null) setRequestProperty("Referer", referer)
                 if (origin != null) setRequestProperty("Origin", origin)
                 cookiesFor(url)?.let { setRequestProperty("Cookie", it) }
                 range?.let { setRequestProperty("Range", it) }
             }
             val code = c.responseCode
+            record(code, referer, url, viaCronet)
             val loc = c.getHeaderField("Location")
             if (code in 300..399 && code != 304 && loc != null) {
                 url = URL(URL(url), loc).toString()
@@ -272,7 +327,8 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
         }
 
         val stream: InputStream = conn.inputStream
-        val length = conn.contentLengthLong
+        val encoding = conn.getHeaderField("Content-Encoding")
+        val length = if (encoding != null && !encoding.equals("identity", true)) -1L else conn.contentLengthLong
         val resp = if (length >= 0) newFixedLengthResponse(RawStatus(code), mime, stream, length)
         else newChunkedResponse(RawStatus(code), mime, stream)
         conn.getHeaderField("Content-Range")?.let { resp.addHeader("Content-Range", it) }
@@ -291,6 +347,19 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
     }
 
     private fun notFound() = cors(newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found"))
+
+    private fun acceptLanguage(): String {
+        val l = Locale.getDefault()
+        return if (l.language == "en") "en-US,en;q=0.9" else "${l.toLanguageTag()},${l.language};q=0.9,en-US;q=0.8,en;q=0.7"
+    }
+
+    private fun fetchSite(referer: String?, target: URL): String {
+        if (referer == null) return "none"
+        val r = try { URL(referer) } catch (e: Exception) { return "cross-site" }
+        if (r.protocol == target.protocol && r.authority == target.authority) return "same-origin"
+        fun site(h: String) = h.split('.').takeLast(2).joinToString(".")
+        return if (site(r.host) == site(target.host)) "same-site" else "cross-site"
+    }
 
     private fun cookiesFor(url: String): String? =
         try { CookieManager.getInstance().getCookie(url) } catch (e: Exception) { null }
