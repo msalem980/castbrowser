@@ -22,7 +22,15 @@ import java.util.concurrent.atomic.AtomicInteger
  * so this holds several likely values (the player frame, its origin, the page, none) and the
  * relay uses whichever one the host accepts, then sticks with it.
  */
-class RequestContext(referers: List<String?>, val userAgent: String) {
+class RequestContext(
+    referers: List<String?>,
+    val userAgent: String,
+    /** Origin of the page frame that plays the video; the browser fetches through that frame. */
+    val frameOrigin: String? = null,
+) {
+    /** Set once the host has refused direct requests but accepted the browser's. */
+    @Volatile var useBrowser = false
+
     val candidates: List<String?> = buildList {
         // Browsers send only "https://site/" as the Referer to other sites (the default
         // strict-origin-when-cross-origin policy), so try that form first, then the full URL.
@@ -56,6 +64,25 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
 
     class Upstream(val conn: HttpURLConnection, val finalUrl: String)
 
+    class BrowserResponse(val status: Int, val contentType: String?, val contentRange: String?, val finalUrl: String?, val body: ByteArray)
+
+    interface BrowserFetcher {
+        /** Blocks (never call on the main thread). Null when no frame of [frameOrigin] is available. */
+        fun fetch(frameOrigin: String?, url: String, range: String?, timeoutMs: Long): BrowserResponse?
+    }
+
+    /** One response, from the network or from the browser. */
+    private class Fetched(
+        val code: Int,
+        val contentType: String,
+        val finalUrl: String,
+        val contentRange: String?,
+        val acceptRanges: String?,
+        val length: Long,
+        val stream: InputStream,
+        val close: () -> Unit,
+    )
+
     private class SubEntry(val url: String?, val ctx: RequestContext?, @Volatile var vtt: String?)
 
     private class RawStatus(private val code: Int) : NanoHTTPD.Response.IStatus {
@@ -71,11 +98,11 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
     /** The last requests the relay made to video hosts, for the error dialog. */
     fun recentLog(): String = synchronized(log) { log.joinToString("\n") }
 
-    private fun record(code: Int, referer: String?, url: String, viaCronet: Boolean) {
+    private fun record(code: Int, via: String, referer: String?, url: String) {
         val u = try { URL(url) } catch (e: Exception) { null }
         val path = u?.path?.let { if (it.length > 40) "…" + it.takeLast(40) else it } ?: url.take(60)
         val time = java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date())
-        val line = "$time  $code  ${if (viaCronet) "chrome-net" else "basic-net"}  ref=${referer ?: "none"}\n    ${u?.host}$path"
+        val line = "$time  $code  $via  ref=${referer ?: "none"}\n    ${u?.host}$path"
         synchronized(log) {
             log.addLast(line)
             while (log.size > 25) log.removeFirst()
@@ -93,6 +120,9 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         @Volatile private var shared: ProxyServer? = null
+
+        /** Lets the relay ask the page itself (the video player's frame) to download something. */
+        @Volatile var browserFetcher: BrowserFetcher? = null
 
         /** Chrome's network stack from Google Play services. Null until ready, or if unavailable. */
         @Volatile var cronet: CronetEngine? = null
@@ -175,15 +205,64 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
     fun subUrl(base: String, id: Int) = "$base/sub/$id.vtt"
 
     fun fetchBytes(url: String, ctx: RequestContext?): Pair<ByteArray, String> {
-        val up = open(url, ctx, null)
-        val c = up.conn
-        try {
-            if (c.responseCode >= 400) throw IOException("HTTP ${c.responseCode} for $url")
-            return c.inputStream.use { it.readBytes() } to up.finalUrl
-        } finally {
-            c.disconnect()
-        }
+        val f = fetch(url, ctx, null)
+        val bytes = readAll(f)
+        if (f.code >= 400) throw IOException("HTTP ${f.code} for $url")
+        return bytes to f.finalUrl
     }
+
+    /**
+     * Gets [target] directly (Chrome network stack, trying Referer variants). If the host refuses,
+     * asks the page's own player frame to fetch it, which sends exactly what the browser sends.
+     */
+    private fun fetch(target: String, ctx: RequestContext?, range: String?): Fetched {
+        if (ctx != null && ctx.useBrowser) browserFetch(target, ctx, range)?.let { return it }
+        val up = try { open(target, ctx, range) } catch (e: IOException) { null }
+        if (up != null) {
+            val code = up.conn.responseCode
+            if (code !in REFUSED || ctx == null) return fromConn(up)
+            val b = browserFetch(target, ctx, range)
+            if (b != null && b.code !in REFUSED) {
+                ctx.useBrowser = true
+                up.conn.disconnect()
+                return b
+            }
+            return fromConn(up)
+        }
+        browserFetch(target, ctx, range)?.let { return it }
+        throw IOException("Can't reach $target")
+    }
+
+    private fun fromConn(up: Upstream): Fetched {
+        val c = up.conn
+        val code = c.responseCode
+        val encoding = c.getHeaderField("Content-Encoding")
+        val len = if (encoding != null && !encoding.equals("identity", true)) -1L else c.contentLengthLong
+        val stream = if (code >= 400) {
+            try { c.errorStream } catch (e: Exception) { null } ?: ByteArrayInputStream(ByteArray(0))
+        } else c.inputStream
+        return Fetched(
+            code, c.contentType ?: "", up.finalUrl, c.getHeaderField("Content-Range"),
+            c.getHeaderField("Accept-Ranges"), len, stream
+        ) { c.disconnect() }
+    }
+
+    private fun browserFetch(target: String, ctx: RequestContext?, range: String?): Fetched? {
+        val fetcher = browserFetcher ?: return null
+        val r = try { fetcher.fetch(ctx?.frameOrigin, target, range, 30_000) } catch (e: Exception) { null }
+        if (r == null) {
+            record(0, "browser (no player frame)", ctx?.frameOrigin, target)
+            return null
+        }
+        record(r.status, "browser", ctx?.frameOrigin, target)
+        if (r.status <= 0) return null
+        return Fetched(
+            r.status, r.contentType ?: "", r.finalUrl?.takeIf { it.startsWith("http") } ?: target,
+            r.contentRange, null, r.body.size.toLong(), ByteArrayInputStream(r.body)
+        ) {}
+    }
+
+    private fun readAll(f: Fetched): ByteArray = try { f.stream.use { it.readBytes() } } finally { f.close() }
 
     /** Opens [target], trying the context's Referer candidates until the host stops answering 401/403. */
     fun open(target: String, ctx: RequestContext?, range: String?): Upstream {
@@ -231,7 +310,7 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
                 range?.let { setRequestProperty("Range", it) }
             }
             val code = c.responseCode
-            record(code, referer, url, viaCronet)
+            record(code, if (viaCronet) "chrome-net" else "basic-net", referer, url)
             val loc = c.getHeaderField("Location")
             if (code in 300..399 && code != 304 && loc != null) {
                 url = URL(URL(url), loc).toString()
@@ -283,25 +362,22 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
         val base = "http://$host"
         val range = if (role == 'm') null else session.headers["range"]
 
-        val up = open(target, ctx, range)
-        val conn = up.conn
-        val code = conn.responseCode
+        val f = fetch(target, ctx, range)
+        val code = f.code
 
         if (code >= 400) {
-            val err = try { conn.errorStream?.use { it.readBytes() } } catch (e: Exception) { null } ?: ByteArray(0)
-            conn.disconnect()
+            val err = try { readAll(f) } catch (e: Exception) { ByteArray(0) }
             return cors(newFixedLengthResponse(RawStatus(code), MIME_PLAINTEXT, ByteArrayInputStream(err), err.size.toLong()))
         }
 
-        val upstreamType = (conn.contentType ?: "").lowercase(Locale.ROOT)
+        val upstreamType = f.contentType.lowercase(Locale.ROOT)
 
         // Playlists: rewrite every URI so it also comes through this server.
         if (role == 'm' || upstreamType.contains("mpegurl")) {
-            val bytes = conn.inputStream.use { it.readBytes() }
-            conn.disconnect()
-            val text = String(bytes, Charsets.UTF_8).removePrefix("﻿")
+            val bytes = readAll(f)
+            val text = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
             if (text.trimStart().startsWith("#EXTM3U")) {
-                val out = HlsRewriter.rewrite(text, up.finalUrl) { abs, r -> streamUrl(base, sid, abs, r) }
+                val out = HlsRewriter.rewrite(text, f.finalUrl) { abs, r -> streamUrl(base, sid, abs, r) }
                 return cors(newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", out))
             }
             val mime = upstreamType.substringBefore(';').ifEmpty { "application/octet-stream" }
@@ -318,8 +394,7 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
                 if (looksWrong && ext != "vtt" && ext != "webvtt") mime = segmentMime(ext)
                 // Some hosts hide TS segments behind a fake image header. Cut it off.
                 if (upstreamType.startsWith("image/") && range == null && ext == "ts") {
-                    val bytes = conn.inputStream.use { it.readBytes() }
-                    conn.disconnect()
+                    val bytes = readAll(f)
                     val off = findTsStart(bytes)
                     return cors(newFixedLengthResponse(
                         Response.Status.OK, mime,
@@ -331,13 +406,10 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
             'i' -> if (looksWrong) mime = "video/mp4"
         }
 
-        val stream: InputStream = conn.inputStream
-        val encoding = conn.getHeaderField("Content-Encoding")
-        val length = if (encoding != null && !encoding.equals("identity", true)) -1L else conn.contentLengthLong
-        val resp = if (length >= 0) newFixedLengthResponse(RawStatus(code), mime, stream, length)
-        else newChunkedResponse(RawStatus(code), mime, stream)
-        conn.getHeaderField("Content-Range")?.let { resp.addHeader("Content-Range", it) }
-        resp.addHeader("Accept-Ranges", conn.getHeaderField("Accept-Ranges") ?: "bytes")
+        val resp = if (f.length >= 0) newFixedLengthResponse(RawStatus(code), mime, f.stream, f.length)
+        else newChunkedResponse(RawStatus(code), mime, f.stream)
+        f.contentRange?.let { resp.addHeader("Content-Range", it) }
+        resp.addHeader("Accept-Ranges", f.acceptRanges ?: "bytes")
         return cors(resp)
     }
 

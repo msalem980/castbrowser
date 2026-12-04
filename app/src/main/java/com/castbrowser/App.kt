@@ -35,8 +35,11 @@ data class PlaybackRequest(
     /** The top-level page. */
     val pageUrl: String? = null,
 ) {
-    fun mediaContext() = RequestContext(listOf(media.referer, frameUrl, pageUrl), userAgent)
-    fun subContext(s: DetectedSub) = RequestContext(listOf(s.referer, frameUrl, pageUrl), userAgent)
+    private val playerOrigin get() = RequestContext.originOf(frameUrl ?: media.referer)
+
+    fun mediaContext() = RequestContext(listOf(media.referer, frameUrl, pageUrl), userAgent, playerOrigin)
+    fun subContext(s: DetectedSub) =
+        RequestContext(listOf(s.referer, frameUrl, pageUrl), userAgent, RequestContext.originOf(s.referer) ?: playerOrigin)
 }
 
 /** Hands the chosen video from the browser to the player screen. */

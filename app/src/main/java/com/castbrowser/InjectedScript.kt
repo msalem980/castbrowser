@@ -20,9 +20,43 @@ object InjectedScript {
       if (b) b.postMessage(JSON.stringify(obj));
     } catch (e) {}
   }
+  function toB64(buf) {
+    var bytes = new Uint8Array(buf), parts = [], chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  // The app asks this frame to download something, so the request is exactly what the
+  // page's own player would send (same origin, Referer, cookies, browser fingerprint).
+  function doFetch(m) {
+    var headers = {};
+    if (m.range) headers['Range'] = m.range;
+    function done(status, type, range, url, b64) {
+      try {
+        bridge().postMessage('R|' + m.id + '|' + status + '|' + encodeURIComponent(type || '') + '|' +
+          encodeURIComponent(range || '') + '|' + encodeURIComponent(url || '') + '|' + (b64 || ''));
+      } catch (e) {}
+    }
+    fetch(m.url, { headers: headers, credentials: 'same-origin' })
+      .then(function (r) {
+        return r.arrayBuffer().then(function (buf) {
+          done(r.status, r.headers.get('content-type'), r.headers.get('content-range'), r.url, toB64(buf));
+        });
+      })
+      .catch(function () { done(0, '', '', '', ''); });
+  }
+
   try {
     var b0 = bridge();
-    if (b0) b0.onmessage = function (ev) { forced = (ev.data === '1'); };
+    if (b0) b0.onmessage = function (ev) {
+      var d = ev.data;
+      if (d === '1' || d === '0') { forced = (d === '1'); return; }
+      if (typeof d === 'string' && d.charAt(0) === '{') {
+        try { var m = JSON.parse(d); if (m.op === 'fetch') doFetch(m); } catch (e) {}
+      }
+    };
   } catch (e) {}
   send({ type: 'hello' });
 

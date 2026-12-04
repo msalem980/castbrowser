@@ -11,8 +11,8 @@ android {
         applicationId = "com.castbrowser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
 
     // A fixed key, so each new build installs as an update over the previous one.

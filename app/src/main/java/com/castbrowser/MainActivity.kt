@@ -43,7 +43,12 @@ import com.google.android.material.floatingactionbutton.ExtendedFloatingActionBu
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Locale
+import java.net.URLDecoder
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
@@ -66,6 +71,39 @@ class MainActivity : AppCompatActivity() {
     private var resumed = false
     private var lastPlayMsg = 0L
     private var lastPlayFrame: String? = null
+    // One reply channel per frame origin, so the relay can ask a player frame to fetch for it.
+    private val frameProxies = ConcurrentHashMap<String, JavaScriptReplyProxy>()
+    private val pendingFetches = ConcurrentHashMap<Int, CompletableFuture<String>>()
+    private val fetchIds = AtomicInteger(1)
+
+    private val browserFetcher = object : ProxyServer.BrowserFetcher {
+        override fun fetch(frameOrigin: String?, url: String, range: String?, timeoutMs: Long): ProxyServer.BrowserResponse? {
+            val proxy = frameOrigin?.let { frameProxies[it] } ?: return null
+            val id = fetchIds.getAndIncrement()
+            val fut = CompletableFuture<String>()
+            pendingFetches[id] = fut
+            val msg = JSONObject().put("op", "fetch").put("id", id).put("url", url)
+                .apply { if (range != null) put("range", range) }.toString()
+            main.post { try { proxy.postMessage(msg) } catch (e: Exception) { fut.complete("") } }
+            return try {
+                parseFetchResult(fut.get(timeoutMs, TimeUnit.MILLISECONDS))
+            } catch (e: Exception) {
+                null
+            } finally {
+                pendingFetches.remove(id)
+            }
+        }
+    }
+
+    /** "R|id|status|type|range|finalUrl|base64" from the page script. */
+    private fun parseFetchResult(raw: String): ProxyServer.BrowserResponse? {
+        val p = raw.split('|', limit = 7)
+        if (p.size < 7) return null
+        fun dec(v: String) = URLDecoder.decode(v, "UTF-8").ifEmpty { null }
+        val body = if (p[6].isEmpty()) ByteArray(0) else android.util.Base64.decode(p[6], android.util.Base64.DEFAULT)
+        return ProxyServer.BrowserResponse(p[2].toIntOrNull() ?: 0, dec(p[3]), dec(p[4]), dec(p[5]), body)
+    }
+
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -213,9 +251,11 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(web, "CastBridge", setOf("*")) { _, message, _, _, reply ->
+            WebViewCompat.addWebMessageListener(web, "CastBridge", setOf("*")) { _, message, sourceOrigin, _, reply ->
+                frameProxies[sourceOrigin.toString().trimEnd('/')] = reply
                 message.data?.let { handleJsMessage(it, reply) }
             }
+            ProxyServer.browserFetcher = browserFetcher
         } else {
             web.addJavascriptInterface(LegacyBridge(), "CastBridge")
         }
@@ -255,6 +295,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 pageUrl = url
                 lastPlayFrame = null
+                frameProxies.clear()
                 if (!urlBar.hasFocus()) urlBar.setText(url)
                 MediaRegistry.clear()
             }
@@ -313,6 +354,12 @@ class MainActivity : AppCompatActivity() {
     // ---------------- messages from the page ----------------
 
     private fun handleJsMessage(json: String, reply: JavaScriptReplyProxy?) {
+        if (json.startsWith("R|")) {
+            // A fetch result can be several MB: hand it over untouched, it's decoded off the main thread.
+            val id = json.substring(2, json.indexOf('|', 2).coerceAtLeast(2)).toIntOrNull() ?: return
+            pendingFetches[id]?.complete(json)
+            return
+        }
         val o = try { JSONObject(json) } catch (e: Exception) { return }
         val frame = o.optString("frame").ifEmpty { pageUrl }
         when (o.optString("type")) {
@@ -430,6 +477,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (ProxyServer.browserFetcher === browserFetcher) ProxyServer.browserFetcher = null
         MediaRegistry.listener = null
         web.destroy()
         super.onDestroy()
