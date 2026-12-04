@@ -24,10 +24,12 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class RequestContext(referers: List<String?>, val userAgent: String) {
     val candidates: List<String?> = buildList {
+        // Browsers send only "https://site/" as the Referer to other sites (the default
+        // strict-origin-when-cross-origin policy), so try that form first, then the full URL.
         for (r in referers) {
             if (r.isNullOrBlank()) continue
-            add(r)
             originOf(r)?.let { add("$it/") }
+            add(r)
         }
         add(null)
     }.distinct()
@@ -85,6 +87,8 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
     private val subIds = AtomicInteger(1)
 
     companion object {
+        private val REFUSED = setOf(401, 403, 404, 410)
+
         const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
@@ -191,7 +195,8 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
             last?.conn?.disconnect()
             val up = openWith(target, ctx.candidates[i], ctx.userAgent, range)
             val code = up.conn.responseCode
-            if (code != 401 && code != 403) {
+            // Some video hosts disguise a refused request as 404, so retry on that too.
+            if (code !in REFUSED) {
                 ctx.working = i
                 return up
             }
