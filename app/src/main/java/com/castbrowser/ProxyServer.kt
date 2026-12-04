@@ -109,6 +109,17 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
         }
     }
 
+    /** A line about a request the page's own player made. */
+    fun logPage(status: Int, kind: String, url: String) = record(status, "page $kind", null, url)
+
+    // Playlists and keys exactly as the page's player received them, by URL.
+    private val captured = ConcurrentHashMap<String, Pair<ByteArray, String>>()
+
+    fun capture(url: String, body: ByteArray, contentType: String) {
+        captured[url] = body to contentType
+        if (captured.size > 200) captured.keys.firstOrNull()?.let { captured.remove(it) }
+    }
+
     private val contexts = ConcurrentHashMap<String, RequestContext>()
     private val subs = ConcurrentHashMap<Int, SubEntry>()
     private val subIds = AtomicInteger(1)
@@ -216,6 +227,10 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
      * asks the page's own player frame to fetch it, which sends exactly what the browser sends.
      */
     private fun fetch(target: String, ctx: RequestContext?, range: String?): Fetched {
+        if (range == null) captured[target]?.let { (body, type) ->
+            record(200, "captured from page", null, target)
+            return Fetched(200, type, target, null, null, body.size.toLong(), ByteArrayInputStream(body)) {}
+        }
         if (ctx != null && ctx.useBrowser) browserFetch(target, ctx, range)?.let { return it }
         val up = try { open(target, ctx, range) } catch (e: IOException) { null }
         if (up != null) {
@@ -255,7 +270,10 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
             return null
         }
         record(r.status, "browser", ctx?.frameOrigin, target)
-        if (r.status <= 0) return null
+        if (r.status <= 0) {
+            record(0, "browser failed: ${r.contentType ?: "?"}", ctx?.frameOrigin, target)
+            return null
+        }
         return Fetched(
             r.status, r.contentType ?: "", r.finalUrl?.takeIf { it.startsWith("http") } ?: target,
             r.contentRange, null, r.body.size.toLong(), ByteArrayInputStream(r.body)

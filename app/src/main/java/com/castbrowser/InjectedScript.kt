@@ -20,6 +20,8 @@ object InjectedScript {
       if (b) b.postMessage(JSON.stringify(obj));
     } catch (e) {}
   }
+  var origFetch = window.fetch ? window.fetch.bind(window) : null;
+
   function toB64(buf) {
     var bytes = new Uint8Array(buf), parts = [], chunk = 0x8000;
     for (var i = 0; i < bytes.length; i += chunk) {
@@ -39,13 +41,14 @@ object InjectedScript {
           encodeURIComponent(range || '') + '|' + encodeURIComponent(url || '') + '|' + (b64 || ''));
       } catch (e) {}
     }
-    fetch(m.url, { headers: headers, credentials: 'same-origin' })
+    if (!origFetch) { done(0, 'no fetch', '', '', ''); return; }
+    origFetch(m.url, { headers: headers, credentials: 'same-origin' })
       .then(function (r) {
         return r.arrayBuffer().then(function (buf) {
           done(r.status, r.headers.get('content-type'), r.headers.get('content-range'), r.url, toB64(buf));
         });
       })
-      .catch(function () { done(0, '', '', '', ''); });
+      .catch(function (e) { done(0, String((e && e.message) || e), '', '', ''); });
   }
 
   try {
@@ -137,6 +140,69 @@ object InjectedScript {
       try { if (self.tagName === 'VIDEO') setTimeout(function () { if (!self.paused) handle(self); }, 0); } catch (e) {}
       return r;
     };
+  } catch (e) {}
+
+  // Watch what the page's own player downloads. Playlists are recognised by their content
+  // ("#EXTM3U"), not their name, and sent to the app together with the body, so the app has
+  // the exact playlist the player got. 16-byte responses are HLS decryption keys.
+  function head7(txt, ab) {
+    if (txt != null) return String(txt).slice(0, 7);
+    if (ab && ab.byteLength >= 7) return String.fromCharCode.apply(null, new Uint8Array(ab, 0, 7));
+    return '';
+  }
+  function classify(u, st, ct, txt, ab) {
+    try {
+      if (!u || String(u).indexOf('http') !== 0) return;
+      if (head7(txt, ab) === '#EXTM3U') {
+        var body = txt != null ? String(txt) : new TextDecoder().decode(ab);
+        send({ type: 'net', url: u, status: st, ct: ct || '', kind: 'playlist', body: body });
+      } else if (ab && ab.byteLength === 16 && st >= 200 && st < 300) {
+        send({ type: 'net', url: u, status: st, ct: ct || '', kind: 'key', body: toB64(ab) });
+      } else if (st >= 400 || st === 0 || /m3u8|\.key|\.ts(\?|$)/i.test(u)) {
+        send({ type: 'net', url: u, status: st, ct: ct || '', kind: 'other',
+               size: ab ? ab.byteLength : (txt ? String(txt).length : 0) });
+      }
+    } catch (e) {}
+  }
+  try {
+    var XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u) { this.__cbUrl = abs(u); return XO.apply(this, arguments); };
+    XMLHttpRequest.prototype.send = function () {
+      var x = this;
+      try {
+        x.addEventListener('loadend', function () {
+          try {
+            var rt = x.responseType, txt = null, ab = null;
+            if (rt === '' || rt === 'text') txt = x.responseText;
+            else if (rt === 'arraybuffer') ab = x.response;
+            classify(x.responseURL || x.__cbUrl, x.status, x.getResponseHeader('content-type'), txt, ab);
+          } catch (e) {}
+        });
+      } catch (e) {}
+      return XS.apply(this, arguments);
+    };
+  } catch (e) {}
+  try {
+    if (origFetch) {
+      window.fetch = function (input, init) {
+        var p = origFetch(input, init);
+        try {
+          var url = abs(typeof input === 'string' ? input : (input && input.url));
+          p.then(function (r) {
+            try {
+              var ct = r.headers.get('content-type') || '';
+              var len = +(r.headers.get('content-length') || 0);
+              if (/m3u8/i.test(url) || ((!len || len < 2000000) && /mpegurl|text|octet|json/i.test(ct))) {
+                r.clone().arrayBuffer().then(function (ab) { classify(url, r.status, ct, null, ab); }, function () {});
+              } else {
+                classify(url, r.status, ct, null, null);
+              }
+            } catch (e) {}
+          }, function () { classify(url, 0, '', null, null); });
+        } catch (e) {}
+        return p;
+      };
+    }
   } catch (e) {}
 
   // hls.js: report the playlist it loads, even when the URL doesn't end in .m3u8.

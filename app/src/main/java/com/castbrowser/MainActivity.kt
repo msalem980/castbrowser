@@ -365,6 +365,24 @@ class MainActivity : AppCompatActivity() {
         when (o.optString("type")) {
             "hello" -> try { reply?.postMessage(if (forcePlayer) "1" else "0") } catch (e: Exception) { }
 
+            "net" -> {
+                val url = o.optString("url")
+                val status = o.optInt("status")
+                val kind = o.optString("kind")
+                if (!url.startsWith("http")) return
+                ProxyServer.get().logPage(status, kind, url)
+                if (status in 200..299) when (kind) {
+                    "playlist" -> {
+                        ProxyServer.get().capture(url, o.optString("body").toByteArray(), "application/vnd.apple.mpegurl")
+                        MediaRegistry.addMedia(DetectedMedia(url, MediaKind.HLS, frame))
+                    }
+                    "key" -> try {
+                        val key = android.util.Base64.decode(o.optString("body"), android.util.Base64.DEFAULT)
+                        ProxyServer.get().capture(url, key, "application/octet-stream")
+                    } catch (e: Exception) { }
+                }
+            }
+
             "media" -> {
                 val url = o.optString("url")
                 if (url.startsWith("http")) {
