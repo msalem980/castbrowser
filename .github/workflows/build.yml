@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -26,3 +29,13 @@ jobs:
         with:
           name: CastBrowser-apk
           path: app/build/outputs/apk/debug/*.apk
+
+      # Also publish the APK on the Releases page, so it can be downloaded directly on a phone.
+      - name: Publish to Releases
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk CastBrowser.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest CastBrowser.apk --title "Cast Browser (latest build)" --notes "Built from ${GITHUB_SHA::7}. Download CastBrowser.apk and open it to install." --latest

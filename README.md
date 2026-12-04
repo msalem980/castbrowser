@@ -49,8 +49,9 @@ Made for an LG OLED65B46LA (2024 B4, Google Cast built in), but it works with an
    folder structure (including `.github/workflows/build.yml`).
 2. Open the **Actions** tab. The "Build APK" workflow runs on every push, or you can start it
    with **Run workflow**.
-3. When it finishes (about 5–8 min), open the run, download **CastBrowser-apk**, unzip it and install
-   `app-debug.apk`. Allow "install unknown apps" for your browser or file manager.
+3. When it finishes (about 3–5 min), the APK is on the repo's **Releases** page as
+   `CastBrowser.apk`. Open it on your phone to install, and allow "install unknown apps" for your
+   browser when asked. (It is also attached to the Actions run as **CastBrowser-apk**.)
 
 ### Option B: Android Studio
 
