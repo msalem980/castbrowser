@@ -13,10 +13,26 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Headers a video host expects: the page it was embedded in, and the browser's user agent. */
-class RequestContext(val referer: String?, val userAgent: String) {
-    val origin: String? = referer?.let { r ->
-        try { URL(r).let { "${it.protocol}://${it.authority}" } } catch (e: Exception) { null }
+/**
+ * Headers a video host expects. WebView often doesn't tell us which Referer the player sent,
+ * so this holds several likely values (the player frame, its origin, the page, none) and the
+ * relay uses whichever one the host accepts, then sticks with it.
+ */
+class RequestContext(referers: List<String?>, val userAgent: String) {
+    val candidates: List<String?> = buildList {
+        for (r in referers) {
+            if (r.isNullOrBlank()) continue
+            add(r)
+            originOf(r)?.let { add("$it/") }
+        }
+        add(null)
+    }.distinct()
+
+    @Volatile var working = 0
+
+    companion object {
+        fun originOf(url: String?): String? =
+            try { url?.let { URL(it).let { u -> "${u.protocol}://${u.authority}" } } } catch (e: Exception) { null }
     }
 }
 
@@ -121,17 +137,37 @@ class ProxyServer private constructor(port: Int) : NanoHTTPD(port) {
         }
     }
 
+    /** Opens [target], trying the context's Referer candidates until the host stops answering 401/403. */
     fun open(target: String, ctx: RequestContext?, range: String?): Upstream {
+        if (ctx == null) return openWith(target, null, DEFAULT_UA, range)
+        val first = ctx.working.coerceIn(0, ctx.candidates.size - 1)
+        val order = listOf(first) + ctx.candidates.indices.filter { it != first }
+        var last: Upstream? = null
+        for (i in order) {
+            last?.conn?.disconnect()
+            val up = openWith(target, ctx.candidates[i], ctx.userAgent, range)
+            val code = up.conn.responseCode
+            if (code != 401 && code != 403) {
+                ctx.working = i
+                return up
+            }
+            last = up
+        }
+        return last!!
+    }
+
+    private fun openWith(target: String, referer: String?, ua: String, range: String?): Upstream {
         var url = target
+        val origin = RequestContext.originOf(referer)
         repeat(8) {
             val c = (URL(url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", ctx?.userAgent ?: DEFAULT_UA)
+                setRequestProperty("User-Agent", ua)
                 setRequestProperty("Accept", "*/*")
-                ctx?.referer?.let { setRequestProperty("Referer", it) }
-                ctx?.origin?.let { setRequestProperty("Origin", it) }
+                if (referer != null) setRequestProperty("Referer", referer)
+                if (origin != null) setRequestProperty("Origin", origin)
                 cookiesFor(url)?.let { setRequestProperty("Cookie", it) }
                 range?.let { setRequestProperty("Range", it) }
             }

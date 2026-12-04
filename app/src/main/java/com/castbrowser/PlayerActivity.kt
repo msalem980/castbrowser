@@ -30,6 +30,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -97,7 +98,14 @@ class PlayerActivity : AppCompatActivity(), SessionAvailabilityListener {
     private val localListener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
             val more = if ((req?.alternatives?.size ?: 0) > 1) " Try another source with the list button." else ""
-            toast("Can't play this stream: ${error.errorCodeName}.$more")
+            val cause = error.cause
+            val detail = if (cause is HttpDataSource.InvalidResponseCodeException) {
+                val what = when (cause.dataSpec.uri.path?.substringAfterLast('/')?.firstOrNull()) {
+                    'm' -> "playlist"; 'f' -> "video segment"; 'k' -> "decryption key"; 'v' -> "video file"; else -> "request"
+                }
+                "the video host answered HTTP ${cause.responseCode} for the $what"
+            } else error.errorCodeName
+            toast("Can't play this stream: $detail.$more")
         }
     }
 
@@ -170,7 +178,7 @@ class PlayerActivity : AppCompatActivity(), SessionAvailabilityListener {
         req = r
         errorShownFor = null
         titleText.text = r.title
-        sid = proxy.registerContext(RequestContext(r.media.referer, r.userAgent))
+        sid = proxy.registerContext(r.mediaContext())
         if (subs.isEmpty()) buildSubs(r)
         probe = if (r.media.kind == MediaKind.HLS) lifecycleScope.async(Dispatchers.IO) { probeFmp4(r) } else null
 
@@ -192,7 +200,7 @@ class PlayerActivity : AppCompatActivity(), SessionAvailabilityListener {
 
     private fun buildSubs(r: PlaybackRequest) {
         r.subs.forEachIndexed { i, s ->
-            val serverId = proxy.registerRemoteSub(s.url, RequestContext(s.referer, r.userAgent))
+            val serverId = proxy.registerRemoteSub(s.url, r.subContext(s))
             subs += SubItem(1000L + i, serverId, uniqueLabel(s.label), s.lang)
         }
         selectedSub = pickDefaultSub(r.subs)
@@ -354,7 +362,7 @@ class PlayerActivity : AppCompatActivity(), SessionAvailabilityListener {
 
     /** The Default Media Receiver needs to know if HLS segments are TS or fragmented MP4. */
     private fun probeFmp4(r: PlaybackRequest): Boolean? = try {
-        val ctx = RequestContext(r.media.referer, r.userAgent)
+        val ctx = r.mediaContext()
         val (bytes, finalUrl) = proxy.fetchBytes(r.media.url, ctx)
         var text = String(bytes, Charsets.UTF_8)
         if (text.contains("#EXT-X-STREAM-INF")) {

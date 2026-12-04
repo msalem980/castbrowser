@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private var docStartScript = false
     private var resumed = false
     private var lastPlayMsg = 0L
+    private var lastPlayFrame: String? = null
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -253,6 +254,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 pageUrl = url
+                lastPlayFrame = null
                 if (!urlBar.hasFocus()) urlBar.setText(url)
                 MediaRegistry.clear()
             }
@@ -325,6 +327,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             "play" -> {
+                if (frame != null && frame != pageUrl) lastPlayFrame = frame
                 val tracks = o.optJSONArray("tracks")
                 if (tracks != null) for (i in 0 until tracks.length()) {
                     val t = tracks.optJSONObject(i) ?: continue
@@ -400,6 +403,8 @@ class MainActivity : AppCompatActivity() {
             subs = MediaRegistry.subList(),
             title = web.title?.takeIf { it.isNotBlank() } ?: (Uri.parse(m.url).host ?: "Video"),
             userAgent = web.settings.userAgentString,
+            frameUrl = lastPlayFrame,
+            pageUrl = pageUrl,
         )
         startActivity(Intent(this, PlayerActivity::class.java))
     }

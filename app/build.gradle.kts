@@ -11,15 +11,27 @@ android {
         applicationId = "com.castbrowser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+
+    // A fixed key, so each new build installs as an update over the previous one.
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("castbrowser.keystore")
+            storePassword = "castbrowser"
+            keyAlias = "castbrowser"
+            keyPassword = "castbrowser"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so the release APK installs without extra setup.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("fixed")
         }
     }
 

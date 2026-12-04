@@ -30,7 +30,14 @@ data class PlaybackRequest(
     val subs: List<DetectedSub>,
     val title: String,
     val userAgent: String,
-)
+    /** The frame whose video was playing (the embedded player), if known. */
+    val frameUrl: String? = null,
+    /** The top-level page. */
+    val pageUrl: String? = null,
+) {
+    fun mediaContext() = RequestContext(listOf(media.referer, frameUrl, pageUrl), userAgent)
+    fun subContext(s: DetectedSub) = RequestContext(listOf(s.referer, frameUrl, pageUrl), userAgent)
+}
 
 /** Hands the chosen video from the browser to the player screen. */
 object PlaybackHolder {
